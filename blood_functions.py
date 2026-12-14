@@ -304,15 +304,20 @@ def evaluate_type2_diabetes(labs, patient, symptoms, family_history, past_histor
     fpg_borderline_flag = in_range(fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], THRESHOLDS2["fasting_plasma_glucose_borderline_high"])
     hba1c_borderline_flag = in_range(hba1c, THRESHOLDS2["hba1c_borderline_low"], THRESHOLDS2["hba1c_borderline_high"])
     insulin_borderline_flag=is_above(fasting_insulin,THRESHOLDS2["fasting_insulin_borderline_high"])
+    
+    hyperglycemia = sum([fpg_flag, hba1c_flag, insulin_flag])
+    hyperglycemia_early = sum([fpg_borderline_flag, hba1c_borderline_flag, insulin_borderline_flag])
+        
+    
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if fpg_flag and hba1c_flag and insulin_flag or (fpg_flag and hba1c_flag and insulin_flag and (symptoms or family_history or past_history)):
+    if (hyperglycemia >= 2) or (hyperglycemia >=2 and (symptoms or family_history or past_history)):
         category = "Significant Pattern"
         _track(triggered, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", fpg_flag)
         _track(triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", hba1c_flag)
         _track(triggered, "fasting_insulin", fasting_insulin, THRESHOLDS["fasting_insulin_high"], ">", insulin_flag)
-    elif fpg_borderline_flag and hba1c_borderline_flag and insulin_borderline_flag or (fpg_borderline_flag and hba1c_borderline_flag and insulin_borderline_flag and (symptoms or family_history or past_history)):
+    elif (hyperglycemia_early >= 2) or (hyperglycemia_early >= 2 and (symptoms or family_history or past_history)):
         category = "Early Pattern"
         _track_range(triggered, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], THRESHOLDS2["fasting_plasma_glucose_borderline_high"], fpg_borderline_flag)
         _track_range(triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_low"], THRESHOLDS2["hba1c_borderline_high"], hba1c_borderline_flag)

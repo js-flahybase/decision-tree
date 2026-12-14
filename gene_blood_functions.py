@@ -1257,20 +1257,30 @@ def evaluate_t2d(labs, patient, genetics, family_history, past_history, symptoms
         note(triggered, "fasting_glucose", fasting_glucose, True, f">={FASTING_GLUCOSE_ELEVATED}")
     elif fg_at_risk:
         note(triggered, "fasting_glucose", fasting_glucose, True, f">={FASTING_GLUCOSE_AT_RISK}")
-
-    hyperglycemia = hba1c_elevated or fg_elevated
-    hyperglycemia_early = hba1c_at_risk or fg_at_risk
     insulin_resistance_elevated = is_above(fasting_insulin, FASTING_INSULIN_RANGE[1])
     insulin_resistance_early = is_above(fasting_insulin, FASTING_INSULIN_RANGE[0])
-
+    
     if insulin_resistance_elevated:
         note(triggered, "fasting_insulin", fasting_insulin, True, f">{FASTING_INSULIN_RANGE[1]}")
     elif insulin_resistance_early:
         note(triggered, "fasting_insulin", fasting_insulin, True, f">{FASTING_INSULIN_RANGE[0]}")
-
-    if (hyperglycemia and insulin_resistance_elevated) or (hyperglycemia and insulin_resistance_elevated and (symptoms or family_history or past_history)):
+    
+    
+    # hyperglycemia = hba1c_elevated or fg_elevated
+    # hyperglycemia_early = hba1c_at_risk or fg_at_risk
+    hyperglycemia = sum([hba1c_elevated, fg_elevated, insulin_resistance_elevated])
+    hyperglycemia_early = sum([hba1c_at_risk, fg_at_risk, insulin_resistance_early])
+    
+    
+    # if (hyperglycemia and insulin_resistance_elevated) or (hyperglycemia and insulin_resistance_elevated and (symptoms or family_history or past_history)):
+    #     category = "Significant Pattern"
+    # elif hyperglycemia_early and insulin_resistance_early:
+    #     category = "Early Pattern"
+    # else:
+    #     category = "Elevated susceptibility"
+    if (hyperglycemia >= 2) or (hyperglycemia >=2 and (symptoms or family_history or past_history)):
         category = "Significant Pattern"
-    elif hyperglycemia_early and insulin_resistance_early:
+    elif hyperglycemia_early >=2:
         category = "Early Pattern"
     else:
         category = "Elevated susceptibility"
