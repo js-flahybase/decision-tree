@@ -1584,6 +1584,11 @@ def evaluate_nafld(labs, patient, genetics, family_history, past_history, sympto
         return [{"Condition": "NAFLD", "Category": GENE_NOT_FOUND}]
     
     age = patient.get("age")
+    if isinstance(age, str):
+        try:
+            age = int(float(age))
+        except ValueError:
+            age = None
     fib4 = labs.get("fib4")
     ast = labs.get("ast")
     alt = labs.get("alt")
@@ -1593,8 +1598,13 @@ def evaluate_nafld(labs, patient, genetics, family_history, past_history, sympto
 
     triggered = []
     fib4_elevated = is_elevated(fib4, FIB4_ELEVATED)
-    fib4_at_risk = is_elevated(fib4, FIB4_AT_RISK[0]) if age < 65 else is_elevated(fib4, FIB4_AT_RISK[1])
-    
+    if age is None:
+        fib4_at_risk = False  # age-tiered threshold - unknown age means this can't be decided either way
+    elif age < 65:
+        fib4_at_risk = is_elevated(fib4, FIB4_AT_RISK[0])
+    else:
+        fib4_at_risk = is_elevated(fib4, FIB4_AT_RISK[1])
+
     if fib4_elevated:
         note(triggered, "fib4", fib4, True, f">={FIB4_ELEVATED}")
     elif fib4_at_risk:
@@ -1933,6 +1943,11 @@ def evaluate_psoriasis(labs, patient, genetics, family_history, past_history, sy
 
     # sex = patient.get("sex")
     age = patient.get("age")
+    if isinstance(age, str):
+        try:
+            age = int(float(age))
+        except ValueError:
+            age = None
     esr_max = esr_upper_normal(age) # updated to only age dependent, sex based threshold removed (not in metropolis)
 
     crp = labs.get("crp")
@@ -2037,6 +2052,11 @@ def evaluate_rheumatoid_arthritis(labs, patient, genetics, family_history, past_
 
     sex = patient.get("sex")
     age = patient.get("age")
+    if isinstance(age, str):
+        try:
+            age = int(float(age))
+        except ValueError:
+            age = None
     esr_max = esr_upper_normal(age) # updated to only age dependent, sex based threshold removed (not in metropolis)
     hdl_min = sex_based_threshold(sex, HDL_C_MALE_MIN, HDL_C_FEMALE_MIN)
 
@@ -2300,8 +2320,6 @@ def evaluate_t2d(labs, patient, genetics, family_history, past_history, symptoms
     elif fg_at_risk:
         note(triggered, "fasting_glucose", fasting_glucose, True, f">={FASTING_GLUCOSE_AT_RISK}")
 
-    hyperglycemia = hba1c_elevated or fg_elevated
-    hyperglycemia_early = hba1c_at_risk or fg_at_risk
     insulin_resistance_elevated = is_above(fasting_insulin, FASTING_INSULIN_RANGE[1])
     insulin_resistance_early = is_above(fasting_insulin, FASTING_INSULIN_RANGE[0])
 
@@ -2310,9 +2328,12 @@ def evaluate_t2d(labs, patient, genetics, family_history, past_history, symptoms
     elif insulin_resistance_early:
         note(triggered, "fasting_insulin", fasting_insulin, True, f">{FASTING_INSULIN_RANGE[0]}")
 
-    if (hyperglycemia and insulin_resistance_elevated) or (hyperglycemia and insulin_resistance_elevated and (symptoms or family_history or past_history)):
+    hyperglycemia = sum([hba1c_elevated, fg_elevated, insulin_resistance_elevated])
+    hyperglycemia_early = sum([hba1c_at_risk, fg_at_risk, insulin_resistance_early])
+
+    if (hyperglycemia >= 2) or (hyperglycemia >=2 and (symptoms or family_history or past_history)):
         category = "Significant Pattern"
-    elif hyperglycemia_early and insulin_resistance_early:
+    elif hyperglycemia_early >=2:
         category = "Early Pattern"
     else:
         category = "Elevated susceptibility"

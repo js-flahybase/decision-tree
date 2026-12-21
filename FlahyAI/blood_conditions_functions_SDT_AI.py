@@ -86,7 +86,8 @@ CONDITION_DOMAINS = {
     "Eczema": "Skin Health",
     "Atopic Dermatitis": "Skin Health",
     "Prostate Cancer": "Cancer",
-    "Celiac Disease": "Immune Health"
+    "Celiac Disease": "Immune Health",
+    "Gilbert's Syndrome": "kidney and Metabolic Health"
 }
 
 
@@ -222,6 +223,33 @@ def is_female(patient: Dict[str, Any]) -> bool:
 def get_age(patient: Dict[str, Any]) -> Optional[float]:
     return _to_float(patient.get("age"))
 
+def get_bmi(patient: Dict[str, Any]) -> Optional[float]:
+    return _to_float(patient.get("bmi"))
+
+def get_waist(patient: Dict[str, Any]) -> Optional[float]:
+    """Return waist circumference in cm, or None if unavailable."""
+    waist_cm = _to_float(patient.get("waist_cm"))
+    if waist_cm is not None:
+        return waist_cm
+
+    waist_in = _to_float(patient.get("waist_inch"))
+    if waist_in is not None:
+        return round(waist_in * 2.54, 1)
+
+    return None
+def get_teen_bmi_cutoff(patient: Dict[str, Any]) -> Optional[float]:
+    """IAP overweight cut-off (23-equivalent curve) for the patient's age and sex."""
+    age = get_age(patient)
+    if age is None:
+        return None
+    if is_male(patient):
+        table = THRESHOLDS.get("bmi_teen_boy", {})
+    elif is_female(patient):
+        table = THRESHOLDS.get("bmi_teen_girl", {})
+    else:
+        return None                      # sex unknown: can't pick a chart
+    age_key = min(max(round(age * 2) / 2, 10.0), 18.0)
+    return _to_float(table.get(f"{age_key:.1f}"))
 
 # def fib4_score(age, ast, platelets, alt) -> Optional[float]:
 #     """FIB-4 = (age * AST) / (platelets * sqrt(ALT))"""
@@ -352,106 +380,190 @@ except (FileNotFoundError, ValueError) as _e:
 # ---------------------------------------------------------------------------
 
 def evaluate_type2_diabetes(labs, patient, symptoms, family_history, past_history):
-    # 2. Pull values from labs / patient
+    age = get_age(patient)
+    bmi = get_bmi(patient)
+    waist =  get_waist(patient)
+     # 2. Pull values from labs / patient
     fpg = labs.get("fasting_glucose")
     hba1c = labs.get("hba1c")
-    # eag = labs.get("estimated_average_glucose_(eag)")
     fasting_insulin = labs.get("fasting_insulin")
-
-    if fpg is None or hba1c is None or fasting_insulin is None:
-        return [{"Condition": "Type 2 Diabetes", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
-
-    # 3. Check if values are abnormal
+    postprandial = labs.get("Postprandial")
+    ogtt = labs.get("ogtt")
+    if  fpg is None or hba1c is None :
+        return [{"Condition": "Type 2 Diabetes", "Category": INSUFFICIENT_DATA,"Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
+    
+        # 3. Check if values are abnormal
     fpg_flag = is_elevated(fpg, THRESHOLDS["fasting_plasma_glucose_high"])
     hba1c_flag = is_elevated(hba1c, THRESHOLDS["hba1c_high"])
-    # eag_flag = is_elevated(eag, THRESHOLDS["eag_high"])
-    insulin_flag = is_above(fasting_insulin, THRESHOLDS["fasting_insulin_high"])
+    bmi_adult_flag = is_elevated(bmi, THRESHOLDS["bmi_adult"])
+    bmi_teen_flag  = is_elevated(bmi, get_teen_bmi_cutoff(patient))                                     # age/sex-specific table
+    if is_male(patient):
+        waist_flag = is_elevated(waist, THRESHOLDS["waist_men"])
+    elif is_female(patient):
+        waist_flag = is_elevated(waist, THRESHOLDS["waist_women"])
+    else:
+        waist_flag = False  
 
-    fpg_borderline_flag = in_range(fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], THRESHOLDS2["fasting_plasma_glucose_borderline_high"])
-    hba1c_borderline_flag = in_range(hba1c, THRESHOLDS2["hba1c_borderline_low"], THRESHOLDS2["hba1c_borderline_high"])
-    insulin_borderline_flag=is_above(fasting_insulin,THRESHOLDS2["fasting_insulin_borderline_high"])
-    # 4. Decide category
-    triggered = []
-    partial_triggered = []
-    if fpg_flag and hba1c_flag and insulin_flag or (fpg_flag and hba1c_flag and insulin_flag and (symptoms or family_history or past_history)):
+    fpg_borderline_flag = is_elevated(fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"])
+    hba1c_borderline_flag = is_elevated(hba1c, THRESHOLDS2["hba1c_borderline_low"])
+    
+    risk = bool(family_history or past_history)   # lists; empty = False
+
+    # susceptible depends only on age/BMI/waist/risk - computed first so the
+    # category decision below (which depends on it) and the age>=30 screening
+    # branch further down (which depends on category) both have what they
+    # need, in dependency order.
+    susceptible = False
+    if age is None:
+        pass
+    elif age <10:
+        pass
+    elif 10 <= age <= 17:
+        susceptible = bmi_teen_flag and risk
+    elif 18 <= age <= 29:
+        susceptible = (bmi_adult_flag or waist_flag) and risk
+    elif age >=30:
+        susceptible = bmi_adult_flag
+
+    # --- Decide category ---
+
+    triggered, partial = [], []
+    if (fpg_flag and hba1c_flag) or ((fpg_flag and hba1c_flag) and (symptoms or past_history or family_history)):
         category = "Significant Pattern"
         _track(triggered, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", fpg_flag)
         _track(triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", hba1c_flag)
-        _track(triggered, "fasting_insulin", fasting_insulin, THRESHOLDS["fasting_insulin_high"], ">", insulin_flag)
-    elif fpg_borderline_flag and hba1c_borderline_flag and insulin_borderline_flag or (fpg_borderline_flag and hba1c_borderline_flag and insulin_borderline_flag and (symptoms or family_history or past_history)):
+    
+    elif fpg_borderline_flag and hba1c_borderline_flag:
         category = "Early Pattern"
-        _track_range(triggered, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], THRESHOLDS2["fasting_plasma_glucose_borderline_high"], fpg_borderline_flag)
-        _track_range(triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_low"], THRESHOLDS2["hba1c_borderline_high"], hba1c_borderline_flag)
-        _track(triggered, "fasting_insulin", fasting_insulin, THRESHOLDS2["fasting_insulin_borderline_high"], ">", insulin_borderline_flag)
+        _track(triggered, "fasting_glucose", fpg,
+                     THRESHOLDS2["fasting_plasma_glucose_borderline_low"],">=", fpg_borderline_flag)
+        _track(triggered, "hba1c", hba1c,
+                     THRESHOLDS2["hba1c_borderline_low"],">=", hba1c_borderline_flag)
+
+    elif susceptible or ((fpg_flag or hba1c_flag or fpg_borderline_flag or hba1c_borderline_flag) and risk):
+        category = "Elevated susceptibility"
     else:
         category = "Typical"
+
+    # --- Screening cadence ---
+    if age is None:
+        screening = "Age missing"
+    elif age <10:
+        screening = "No routine Screening"
+    elif 10 <= age <= 17:
+        screening = (
+                    "Repeat every 3 months" if category == "Significant Pattern"
+                    else "Repeat every 6 months or yearly" if category == "Early Pattern" or category == "Elevated susceptibility"
+                    else ""
+                )
+    elif 18 <= age <= 29:
+        screening = (
+            "Repeat every 3 months" if category == "Significant Pattern"
+            else "Repeat every 6 months or yearly" if category == "Early Pattern" or category == "Elevated susceptibility"
+            else ""
+        )
+    elif age >=30:
+        screening = (
+                    "Repeat every 3 months" if category == "Significant Pattern"
+                    else "Repeat every 6 months or yearly" if category == "Early Pattern" or category == "Elevated susceptibility"
+                    else ""
+                )
+    else:
+        screening = (
+                    "Repeat every 3 months" if category == "Significant Pattern"
+                    else "Repeat every 6 months or yearly" if category == "Early Pattern" or category == "Elevated susceptibility"
+                    else ""
+                )
+    if is_female(patient) and patient.get("pregnant"):
+        susceptible = True
+        screening = "Screen at first antenatal visit and again at 24-28 weeks"
+    elif is_female(patient) and patient.get("previous_gdm"):
+        susceptible = True
+        screening = "Continue every 1-3 years"
+
+    # Anything abnormal that didn't make the full pattern goes in "partial"
+    if category in ("Elevated susceptibility", "Typical"):
         if fpg_flag:
-            _track(partial_triggered, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", fpg_flag)
+            _track(partial, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", True)
         elif fpg_borderline_flag:
-           _track_range(partial_triggered, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], THRESHOLDS2["fasting_plasma_glucose_borderline_high"], fpg_borderline_flag)
+            _track(partial, "fasting_glucose", fpg,
+                     THRESHOLDS2["fasting_plasma_glucose_borderline_low"], ">=", fpg_borderline_flag)
         if hba1c_flag:
-            _track(partial_triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", hba1c_flag)
+            _track(partial, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", True)
         elif hba1c_borderline_flag:
-            _track_range(partial_triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_low"], THRESHOLDS2["hba1c_borderline_high"], hba1c_borderline_flag)
-        # _track(partial_triggered, "eag", eag, THRESHOLDS["eag_high"], ">=", eag_flag)
-        if insulin_flag:
-            _track(partial_triggered, "fasting_insulin", fasting_insulin, THRESHOLDS["fasting_insulin_high"], ">", insulin_flag)
-        elif insulin_borderline_flag:
-            _track(partial_triggered, "fasting_insulin", fasting_insulin, THRESHOLDS2["fasting_insulin_borderline_high"], ">", insulin_borderline_flag)
+            _track(partial, "hba1c", hba1c,
+                                             THRESHOLDS2["hba1c_borderline_low"], ">=", True)
+
+
+ # --- Missing confirmatory tests ---
+    a1c_abnormal = hba1c_flag or hba1c_borderline_flag
+    fpg_abnormal = fpg_flag or fpg_borderline_flag
+    # insulin_abnormal = insulin_flag or insulin_borderline_flag
+
+    missing_tests = []
+    if fpg is None:
+        missing_tests.append("Fasting glucose")
+    if hba1c is None:
+        missing_tests.append("HbA1c")
+    if fasting_insulin is None:
+        missing_tests.append("Fasting insulin")
+    if ogtt is None or postprandial is None :                      # two_h = ogtt, or postprandial if ogtt is missing
+        missing_tests.append("2-hour OGTT or postprandial glucose")
+
+    if (a1c_abnormal or fpg_abnormal) and missing_tests:
+        abnormal = []
+        if hba1c_flag:
+            _track(abnormal, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", True)
+        elif hba1c_borderline_flag:
+            _track(abnormal, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_low"], ">=", True)
+        if fpg_flag:
+            _track(abnormal, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">", True)
+        elif fpg_borderline_flag:
+            _track(abnormal, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_low"], ">", True)
+    recommendation = screening
+    if (a1c_abnormal or fpg_abnormal) and missing_tests:
+        recommendation = ("Abnormal " + ", ".join(abnormal)
+                       + " found. Please complete: " + "; ".join(missing_tests)
+                       + ". These are required for excluding other causes. " + screening)
 
     return [{
         "Condition": "Type 2 Diabetes",
         "Category": category,
-        "Values": _fmt_values(fasting_glucose=fpg, hba1c=hba1c, fasting_insulin=fasting_insulin),
+        "Values": _fmt_values(fasting_glucose=fpg, hba1c=hba1c,
+                               bmi=bmi, waist_cm=waist),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
-    }]
+        "PartialTriggered": ", ".join(partial),
+        "Screening": screening,
+        "Recommendation": recommendation,
+        }]
+    
 evaluate_type2_diabetes_schema = {
     'type': 'function',
     'function': {
         'name': 'evaluate_type2_diabetes',
-        'description': 'Evaluate Type 2 Diabetes susceptibility from fasting glucose, hba1c and fasting insulin. Blood-only - no genetics dependency.',
+        'description': ('Evaluate Type 2 Diabetes / prediabetes from fasting glucose, HbA1c, and fasting insulin. '
+                        'Blood-only - no genetics dependency.'),
         'parameters': {
             'type': 'object',
             'properties': {
-                'fasting_glucose': {
-                    'type': ['number', 'null'],
-                    'description': 'fasting_glucose, mg/dL. Null if not tested.',
-                },
-                'hba1c': {
-                    'type': ['number', 'null'],
-                    'description': 'hba1c, %. Null if not tested.',
-                },
-                'fasting_insulin': {
-                    'type': ['number', 'null'],
-                    'description': 'fasting_insulin, uIU/mL. Null if not tested.',
-                },
-                'family_history': {
-                    'type': 'array',
-                    'items': {
-                        'type': 'string',
-                        'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('family_history', []),
-                    },
-                    'description': 'Which of these the patient reports in family history.',
-                },
-                'past_history': {
-                    'type': 'array',
-                    'items': {
-                        'type': 'string',
-                        'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('past_history', []),
-                    },
-                    'description': "Which of these are in the patient's own past medical history.",
-                },
-                'symptoms': {
-                    'type': 'array',
-                    'items': {
-                        'type': 'string',
-                        'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('symptoms', []),
-                    },
-                    'description': 'Which of these symptoms the patient reports.',
-                },
+                'fasting_glucose': {'type': ['number', 'null'], 'description': 'Fasting plasma glucose, mg/dL. Null if not tested.'},
+                'hba1c': {'type': ['number', 'null'], 'description': 'HbA1c, %. Null if not tested.'},
+                'fasting_insulin': {'type': ['number', 'null'], 'description': 'Fasting insulin, uIU/mL. Null if not tested.'},
+                'ogtt': {'type': ['number', 'null'], 'description': '2-hour plasma glucose after 75 g OGTT, mg/dL. Null if not tested.'},
+                'postprandial': {'type': ['number', 'null'], 'description': 'Postprandial glucose, mg/dL. Used only if ogtt is null.'},
+                'bmi': {'type': ['number', 'null'], 'description': 'Body Mass Index, kg/m². Null if not tested.'},
+                'waist': {'type': ['number', 'null'], 'description': 'Waist circumference, cm. Null if not tested.'},
+                'family_history': {'type': 'array', 'items': {'type': 'string',
+                    'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('family_history', [])},
+                    'description': 'Which of these the patient reports in family history.'},
+                'past_history': {'type': 'array', 'items': {'type': 'string',
+                    'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('past_history', [])},
+                    'description': "Which of these are in the patient's own past medical history."},
+                'symptoms': {'type': 'array', 'items': {'type': 'string',
+                    'enum': USER_CONTEXT.get('Type 2 Diabetes', {}).get('symptoms', [])},
+                    'description': 'Which of these symptoms the patient reports.'},
             },
-            'required': ['fasting_glucose', 'hba1c', 'fasting_insulin', 'family_history', 'past_history', 'symptoms'],
+            'required': ['fasting_glucose', 'hba1c', 'bmi', 'waist', 'family_history', 'past_history', 'symptoms'],
             'additionalProperties': False,
         },
         'strict': True,
@@ -464,7 +576,7 @@ def evaluate_maturity_onset_diabetes_of_the_young(labs, patient, symptoms, famil
     hba1c = labs.get("hba1c")
     age = get_age(patient)
 
-    if fpg is None or hba1c is None:
+    if age is None or fpg is None or hba1c is None:
         return [{"Condition": "Maturity-Onset Diabetes of the Young", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
 
     # 3. Check if values are abnormal
@@ -474,22 +586,33 @@ def evaluate_maturity_onset_diabetes_of_the_young(labs, patient, symptoms, famil
 
     fpg_borderline_flag = is_elevated(fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_high_MODY"])
     hba1c_borderline_flag = is_elevated(hba1c, THRESHOLDS2["hba1c_borderline_MODY"])
-
     # 4. Decide category
     # Note: definitive diagnosis requires genetic testing; this is a lab-pattern flag only.
     triggered = []
     partial_triggered = []
-    if age_flag and fpg_flag and hba1c_flag or (age_flag and fpg_flag and hba1c_flag and (symptoms or family_history or past_history)):
+    if age_flag and fpg_flag and hba1c_flag and family_history:
         category = "Significant Pattern"
         _track(triggered, "age", age, THRESHOLDS["age_low"], "<", age_flag)
         _track(triggered, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", fpg_flag)
         _track(triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", hba1c_flag)
         
-    elif age_flag and fpg_borderline_flag and hba1c_borderline_flag or (age_flag and fpg_borderline_flag and hba1c_borderline_flag and (symptoms or family_history or past_history)):
+    elif age_flag and fpg_borderline_flag and hba1c_borderline_flag and family_history:
             category = "Early Pattern"
             _track(triggered, "age", age, THRESHOLDS["age_low"], "<", age_flag)
             _track(triggered, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_high_MODY"], ">=", fpg_borderline_flag)
             _track(triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_MODY"], ">=", hba1c_borderline_flag)
+    elif (age_flag and ((fpg_flag and hba1c_flag) or (fpg_borderline_flag and hba1c_borderline_flag))) or (age_flag and ((fpg_flag and hba1c_flag) or (fpg_borderline_flag and hba1c_borderline_flag))  and (symptoms or past_history)):
+        category = "Elevated susceptibility"
+        if age_flag:
+                if fpg_flag:
+                    _track(partial_triggered, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">=", fpg_flag)
+                elif fpg_borderline_flag:
+                    _track(partial_triggered, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_high_MODY"], ">=", fpg_borderline_flag)
+                if hba1c_flag:
+                    _track(partial_triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", hba1c_flag)
+                elif hba1c_borderline_flag:
+                    _track(partial_triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_MODY"], ">=", hba1c_borderline_flag)
+            
     else:
         category = "Typical"
         if age_flag:
@@ -502,12 +625,61 @@ def evaluate_maturity_onset_diabetes_of_the_young(labs, patient, symptoms, famil
             elif hba1c_borderline_flag:
                 _track(partial_triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_MODY"], ">=", hba1c_borderline_flag)
     
+    # --- Screening cadence ---
+    if age is None:
+        screening = "Age missing"
+    elif age < 0.5:
+        screening = ("Diabetes diagnosed before 6 months of age: refer for genetic testing for "
+                     "neonatal diabetes - do not wait for "
+                     "islet autoantibody results.")
+    elif age < 26:
+        screening = (
+                    "Consider genetic testing" if category == "Significant Pattern" or category == "Early Pattern"
+                    else "Perform tests for islet autoantibodies and C-peptide; if they're negative and C-peptide is preserved, then consider genetic testing" if category == "Elevated susceptibility"
+                    else ""
+                )
+    elif age <= 35:
+        screening = (
+            "Perform tests for islet autoantibodies and C-peptide; if they're negative and C-peptide is preserved, then consider genetic testing" if category == "Significant Pattern" or  category == "Early Pattern" or category == "Elevated susceptibility"
+            else ""
+        )
+    else:
+        screening = ""
+     # --- Missing confirmatory tests ---
+    
+    a1c_abnormal = hba1c_flag or hba1c_borderline_flag
+    fpg_abnormal = fpg_flag or fpg_borderline_flag
+
+    missing_tests = []
+    if fpg is None:
+        missing_tests.append("Fasting glucose")
+    if hba1c is None:
+        missing_tests.append("HbA1c")
+    
+
+    recommendation = screening
+    if (a1c_abnormal or fpg_abnormal) and age_flag and missing_tests:
+        abnormal = []
+        if hba1c_flag:
+            _track(abnormal, "hba1c", hba1c, THRESHOLDS["hba1c_high"], ">=", True)
+        elif hba1c_borderline_flag:
+            _track(abnormal, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_MODY"], ">=", True)
+        if fpg_flag:
+            _track(abnormal, "fasting_glucose", fpg, THRESHOLDS["fasting_plasma_glucose_high"], ">", True)
+        elif fpg_borderline_flag:
+            _track(abnormal, "fasting_glucose", fpg, THRESHOLDS2["fasting_plasma_glucose_borderline_high_MODY"], ">=", True)
+        recommendation = ("Abnormal " + ", ".join(abnormal)
+                               + " found. Please complete: " + "; ".join(missing_tests) + "; Islet autoantibodies: GAD65, IA-2, ZnT8 ; C-peptide: fasting or random (paired with glucose) and Fasting insulin. "
+                               + ". These are required for excluding other causes. " + screening)
+
     return [{
         "Condition": "Maturity-Onset Diabetes of the Young",
         "Category": category,
         "Values": _fmt_values(fasting_glucose=fpg, hba1c=hba1c, age=age),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_maturity_onset_diabetes_of_the_young_schema = {
     'type': 'function',
@@ -528,6 +700,10 @@ evaluate_maturity_onset_diabetes_of_the_young_schema = {
                 'age': {
                     'type': 'integer',
                     'description': "Patient's age in years.",
+                },
+                'bmi': {
+                    'type': ['number', 'null'], 
+                    'description': 'Body Mass Index, kg/m². Null if not tested.'
                 },
                 'family_history': {
                     'type': 'array',
@@ -554,7 +730,7 @@ evaluate_maturity_onset_diabetes_of_the_young_schema = {
                     'description': 'Which of these symptoms the patient reports.',
                 },
             },
-            'required': ['fasting_glucose', 'hba1c', 'age', 'family_history', 'past_history', 'symptoms'],
+            'required': ['fasting_glucose', 'hba1c', 'age', 'bmi','family_history', 'past_history', 'symptoms'],
             'additionalProperties': False,
         },
         'strict': True,
@@ -565,14 +741,16 @@ def evaluate_hypothyroidism(labs, patient, symptoms, family_history, past_histor
     # 2. Pull values from labs / patient
     tsh = labs.get("tsh")
     free_t4 = labs.get("free_t4")
+    total_t4 = labs.get("total_t4")
     tpoab = labs.get("tpoab")
 
-    if tsh is None or free_t4 is None or tpoab is None:
+    if tsh is None or (free_t4 is None and total_t4 is None):
         return [{"Condition": "Hypothyroidism", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
 
     # 3. Check if values are abnormal
     tsh_flag = is_above(tsh, THRESHOLDS["tsh_high_hypothyroid"])
     t4_flag = is_below(free_t4, THRESHOLDS["free_t4_low_hypothyroid"])
+    t4_total_flag= is_below(total_t4, THRESHOLDS["total_t4_low_hypothyroid"])
     tpoab_flag = is_elevated(tpoab,THRESHOLDS["TPOAB_UPPER_NORMAL"])
     tsh_borderline_flag = in_range(
         tsh, THRESHOLDS2["tsh_borderline_hypothyroid"][0],
@@ -582,20 +760,45 @@ def evaluate_hypothyroidism(labs, patient, symptoms, family_history, past_histor
         free_t4, THRESHOLDS2["free_t4_range"][0],
         THRESHOLDS2["free_t4_range"][1]
     )
+    total_t4_normal_flag = in_range(
+            total_t4, THRESHOLDS2["total_t4_range"][0],
+            THRESHOLDS2["total_t4_range"][1]
+        )
 
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if tsh_flag and t4_flag and tpoab_flag or (tsh_flag and t4_flag and tpoab_flag and (symptoms or family_history or past_history)):
+    has_context = symptoms or family_history or past_history
+    t4_any = t4_flag or t4_total_flag
+    T4_normal_any = t4_normal_flag or total_t4_normal_flag
+    
+
+    if (
+        (tsh_flag and t4_any and tpoab_flag)
+        or (tsh_flag and t4_any and tpoab_flag and has_context)
+    ):
         category = "Significant Pattern"
         _track(triggered, "tsh", tsh, THRESHOLDS["tsh_high_hypothyroid"], ">=", tsh_flag)
         _track(triggered, "free_t4", free_t4, THRESHOLDS["free_t4_low_hypothyroid"], "<", t4_flag)
+        _track(triggered, "total_t4", total_t4, THRESHOLDS["total_t4_low_hypothyroid"], "<", t4_total_flag)
         _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)
-    elif tsh_borderline_flag and t4_normal_flag and tpoab_flag or (tsh_borderline_flag and t4_normal_flag and tpoab_flag and (symptoms or family_history or past_history)):
+    elif(
+        (tsh_flag and t4_any)
+        or (tsh_flag and t4_any and has_context)
+        or (tsh_borderline_flag and T4_normal_any and tpoab_flag)
+        or (tsh_borderline_flag and T4_normal_any and tpoab_flag and has_context)
+    ):
         category = "Early Pattern"
         _track_range(triggered, "tsh", tsh, THRESHOLDS2["tsh_borderline_hypothyroid"][0], THRESHOLDS2["tsh_borderline_hypothyroid"][1], tsh_borderline_flag)
         _track_range(triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], t4_normal_flag)
-        _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)  
+        _track_range(triggered, "total_t4", total_t4, THRESHOLDS2["total_t4_range"][0], THRESHOLDS2["total_t4_range"][1], total_t4_normal_flag)
+        _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)
+    elif tsh_borderline_flag and T4_normal_any:
+            category = "Elevated susceptibility"
+            _track_range(triggered, "tsh", tsh, THRESHOLDS2["tsh_borderline_hypothyroid"][0], THRESHOLDS2["tsh_borderline_hypothyroid"][1], tsh_borderline_flag)
+            _track_range(triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], t4_normal_flag)
+            _track_range(triggered, "total_t4", total_t4, THRESHOLDS2["total_t4_range"][0], THRESHOLDS2["total_t4_range"][1], total_t4_normal_flag)
+            _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)
     else:
         category = "Typical"
         if tsh_flag:
@@ -607,13 +810,51 @@ def evaluate_hypothyroidism(labs, patient, symptoms, family_history, past_histor
         # elif t4_normal_flag:
         #     _track_range(partial_triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], t4_normal_flag)
         _track(partial_triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag) 
+        
+    
+    screening = "see a GP soon and repeat TSH and free T4" if category in ("Significant Pattern", "Early Pattern") else "repeat TSH and free T4 in 6-12 months" if category == "Elevated susceptibility" else ""
+    
+    tsh_abnormal = tsh_flag or tsh_borderline_flag
+    t4_abnormal = t4_flag or t4_total_flag
+    TPOAB_abnormal = tpoab_flag
+    missing_tests = []
+    if tsh is None:
+        missing_tests.append("TSH")
+    if free_t4 is None:
+        missing_tests.append("Free T4")
+    if tpoab is None:
+        missing_tests.append("TPOAb")
+        
+    recommendation = screening
+    abnormal_names = [
+        name for name, flag in (
+            ("TSH", tsh_abnormal),
+            ("Free T4", t4_abnormal),
+            ("TPOAb", TPOAB_abnormal),
+        ) if flag
+    ]
+
+    if abnormal_names and missing_tests:
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"Please complete: {'; '.join(missing_tests)}. "
+            f"These are required for excluding other causes. {screening}"
+        )
+    elif abnormal_names and category != "Typical":
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"All required tests are available. {screening}"
+        )
+        
 
     return [{
         "Condition": "Hypothyroidism",
         "Category": category,
         "Values": _fmt_values(tsh=tsh, free_t4=free_t4, tpoab=tpoab),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_hypothyroidism_schema = {
     'type': 'function',
@@ -634,6 +875,10 @@ evaluate_hypothyroidism_schema = {
                 'tpoab': {
                     'type': ['number', 'null'],
                     'description': 'tpoab, IU/mL. Null if not tested.',
+                },
+                'total_t4': {
+                    'type': ['number', 'null'],
+                    'description': 'total_t4, ug/dL. Null if not tested.',
                 },
                 'family_history': {
                     'type': 'array',
@@ -673,8 +918,10 @@ def evaluate_hyperthyroidism(labs, patient, symptoms, family_history, past_histo
     free_t4 = labs.get("free_t4")
     free_t3 = labs.get("free_t3")
     tpoab = labs.get("tpoab")
+    total_t4 = labs.get("total_t4")
+    total_t3 = labs.get("total_t3")
 
-    if tsh is None or free_t4 is None or free_t3 is None or tpoab is None:
+    if tsh is None or (free_t4 is None and total_t4 is None) or (free_t3 is None and total_t3 is None):
         return [{"Condition": "Hyperthyroidism", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
 
     # 3. Check if values are abnormal
@@ -682,6 +929,8 @@ def evaluate_hyperthyroidism(labs, patient, symptoms, family_history, past_histo
     tsh_flag = is_below(tsh, THRESHOLDS["tsh_low_hyperthyroid"])
     t4_flag = is_above(free_t4, THRESHOLDS["free_t4_high_hyperthyroid"])
     t3_flag = is_above(free_t3, THRESHOLDS["free_t3_high_hyperthyroid"])
+    total_t3_flag = is_above(total_t3, THRESHOLDS["total_t3_high_hyperthyroid"])
+    total_t4_flag = is_above(total_t4, THRESHOLDS["total_t4_high_hyperthyroid"])
 
     tsh_borderline_flag = in_range(
         tsh, THRESHOLDS2["tsh_borderline_hyperthyroid"][0],
@@ -695,22 +944,52 @@ def evaluate_hyperthyroidism(labs, patient, symptoms, family_history, past_histo
         free_t3, THRESHOLDS2["free_t3_range"][0],
         THRESHOLDS2["free_t3_range"][1]
     )
+    total_t4_normal_flag = in_range(
+        total_t4, THRESHOLDS2["total_t4_range"][0],
+        THRESHOLDS2["total_t4_range"][1]
+    )
+    total_t3_normal_flag = in_range(
+        total_t3, THRESHOLDS2["total_t3_range"][0],
+        THRESHOLDS2["total_t3_range"][1]
+    )
 
+    t4_any = t4_flag or total_t4_flag
+    t3_any = t3_flag or total_t3_flag
+    T4_normal_any = t4_normal_flag or total_t4_normal_flag
+    T3_normal_any = t3_normal_flag or total_t3_normal_flag
+    has_context = symptoms or family_history or past_history
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if tsh_flag and t4_flag and t3_flag and tpoab_flag or (tsh_flag and t4_flag and t3_flag and tpoab_flag and (symptoms or family_history or past_history)):
+    if (
+        (tsh_flag and t4_any and t3_any and tpoab_flag) 
+        or (tsh_flag and t4_any and t3_any and tpoab_flag and has_context)
+    ):
         category = "Significant Pattern"
         _track(triggered, "tsh", tsh, THRESHOLDS["tsh_low_hyperthyroid"], "<", tsh_flag)
         _track(triggered, "free_t4", free_t4, THRESHOLDS["free_t4_high_hyperthyroid"], ">", t4_flag)
         _track(triggered, "free_t3", free_t3, THRESHOLDS["free_t3_high_hyperthyroid"], ">", t3_flag)
         _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)    
-    elif tsh_borderline_flag and t4_normal_flag and t3_normal_flag and tpoab_flag or (tsh_borderline_flag and t4_normal_flag and t3_normal_flag and tpoab_flag and (symptoms or family_history or past_history)):
+    elif(
+        (tsh_flag and t4_any and t3_any)
+        or (tsh_flag and t4_any and t3_any and has_context)
+        or ( tsh_borderline_flag and T4_normal_any and T3_normal_any and tpoab_flag)
+        or (tsh_borderline_flag and T4_normal_any and T3_normal_any and tpoab_flag and has_context)
+    ):
         category = "Early Pattern"  
         _track_range(triggered, "tsh", tsh, THRESHOLDS2["tsh_borderline_hyperthyroid"][0], THRESHOLDS2["tsh_borderline_hyperthyroid"][1], tsh_borderline_flag)
-        _track_range(triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], t4_normal_flag)
-        _track_range(triggered, "free_t3", free_t3, THRESHOLDS2["free_t3_range"][0], THRESHOLDS2["free_t3_range"][1], t3_normal_flag)
+        _track_range(triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], T4_normal_any)
+        _track_range(triggered, "free_t3", free_t3, THRESHOLDS2["free_t3_range"][0], THRESHOLDS2["free_t3_range"][1], T3_normal_any)
         _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)   
+    elif (
+        (tsh_borderline_flag and T4_normal_any and T3_normal_any)
+        or (tsh_borderline_flag and T4_normal_any and T3_normal_any and has_context)
+    ):
+        category = "Elevated susceptibility"  
+        _track_range(triggered, "tsh", tsh, THRESHOLDS2["tsh_borderline_hyperthyroid"][0], THRESHOLDS2["tsh_borderline_hyperthyroid"][1], tsh_borderline_flag)
+        _track_range(triggered, "free_t4", free_t4, THRESHOLDS2["free_t4_range"][0], THRESHOLDS2["free_t4_range"][1], T4_normal_any)
+        _track_range(triggered, "free_t3", free_t3, THRESHOLDS2["free_t3_range"][0], THRESHOLDS2["free_t3_range"][1], T3_normal_any)
+        _track(triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag) 
     else:
         category = "Typical"
         if tsh_flag:
@@ -726,13 +1005,53 @@ def evaluate_hyperthyroidism(labs, patient, symptoms, family_history, past_histo
         # elif t3_normal_flag:
         #     _track_range(partial_triggered, "free_t3", free_t3, THRESHOLDS2["free_t3_range"][0], THRESHOLDS2["free_t3_range"][1], t3_normal_flag)
         _track(partial_triggered, "tpoab", tpoab, THRESHOLDS["TPOAB_UPPER_NORMAL"], ">=", tpoab_flag)
+    
+    screening = "see a GP soon and repeat TSH and free T4" if category in ("Significant Pattern", "Early Pattern") else "repeat TSH and free T4 in 6-12 months" if category == "Elevated susceptibility" else ""
         
+    tsh_abnormal = tsh_flag or tsh_borderline_flag
+    t4_abnormal = t4_any
+    t3_abnormal = t3_any
+    TPOAB_abnormal = tpoab_flag
+    missing_tests = []
+    if tsh is None:
+        missing_tests.append("TSH")
+    if free_t4 is None:
+        missing_tests.append("Free T4")
+    if free_t3 is None:
+        missing_tests.append("Free T3")
+    if tpoab is None:
+        missing_tests.append("TPOAb")
+        
+    recommendation = screening
+    abnormal_names = [
+        name for name, flag in (
+            ("TSH", tsh_abnormal),
+            ("Free T4", t4_abnormal),
+            ("Free T3", t3_abnormal),
+            ("TPOAb", TPOAB_abnormal),
+        ) if flag
+    ]
+
+    if abnormal_names and missing_tests:
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"Please complete: {'; '.join(missing_tests)} ; TRAb. "
+            f"These are required for excluding other causes. {screening}"
+        )
+    elif abnormal_names and category != "Typical":
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"All required tests are available. {screening}"
+        )
+          
     return [{
         "Condition": "Hyperthyroidism",
         "Category": category,
         "Values": _fmt_values(tsh=tsh, free_t4=free_t4, free_t3=free_t3, tpoab=tpoab),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_hyperthyroidism_schema = {
     'type': 'function',
@@ -757,6 +1076,14 @@ evaluate_hyperthyroidism_schema = {
                 'tpoab': {
                     'type': ['number', 'null'],
                     'description': 'tpoab, IU/mL. Null if not tested.',
+                },
+                'total_t4': {
+                    'type': ['number', 'null'],
+                    'description': 'total_t4, ug/dL. Null if not tested.',
+                },
+                'total_t3': {
+                    'type': ['number', 'null'],
+                    'description': 'total_t3, ng/dL. Null if not tested.',
                 },
                 'family_history': {
                     'type': 'array',
@@ -802,9 +1129,8 @@ def evaluate_coronary_artery_disease(labs, patient, symptoms, family_history, pa
 
     # 3. Check if values are abnormal
     ldl_flag = is_elevated(ldl_c, THRESHOLDS["ldl_high"])
-    crp_flag = is_elevated(crp, THRESHOLDS["crp_high_cardiac"])
-    lpa_flag = is_elevated(lpa, THRESHOLDS["lpa_high"])
-
+    crp_flag = in_range(crp, THRESHOLDS["crp_high_cardiac"][0],THRESHOLDS["crp_high_cardiac"][1])
+    crp_too_high = is_above(crp, THRESHOLDS["crp_high_cardiac"][1])
     lpa_borderline_flag = is_elevated(lpa, THRESHOLDS2["lpa_borderline_high"])
 
     # 4. Decide category
@@ -813,26 +1139,75 @@ def evaluate_coronary_artery_disease(labs, patient, symptoms, family_history, pa
     if ldl_flag and crp_flag or (ldl_flag and crp_flag and (symptoms or family_history or past_history)):
         category = "Significant Pattern"
         _track(triggered, "ldl_c", ldl_c, THRESHOLDS["ldl_high"], ">=", ldl_flag)
-        _track(triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"], ">=", crp_flag)
-        _track(triggered, "lpa", lpa, THRESHOLDS["lpa_high"], ">=", lpa_flag)
-    elif lpa_borderline_flag:
+        _track_range(triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][0], THRESHOLDS["crp_high_cardiac"][1], crp_flag)
+        _track(triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][1], ">", crp_too_high)
+        _track(triggered, "lpa", lpa, THRESHOLDS2["lpa_borderline_high"], ">=", lpa_borderline_flag)
+    elif lpa_borderline_flag or (ldl_flag or crp_flag):
         category = "Elevated susceptibility"
         _track(triggered, "lpa", lpa, THRESHOLDS2["lpa_borderline_high"], ">=", lpa_borderline_flag)
+        _track(triggered, "ldl_c", ldl_c, THRESHOLDS["ldl_high"], ">=", ldl_flag)
+        _track_range(triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][0], THRESHOLDS["crp_high_cardiac"][1], crp_flag)
+        _track(triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][1], ">", crp_too_high)
     else:
         category = "Typical"
         _track(partial_triggered, "ldl_c", ldl_c, THRESHOLDS["ldl_high"], ">=", ldl_flag)
-        _track(partial_triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"], ">=", crp_flag)
-        if lpa_flag:
-            _track(partial_triggered, "lpa", lpa, THRESHOLDS["lpa_high"], ">=", lpa_flag)
-        elif lpa_borderline_flag:
-            _track(partial_triggered, "lpa", lpa, THRESHOLDS2["lpa_borderline_high"], ">=", lpa_borderline_flag)
+        _track_range(partial_triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][0], THRESHOLDS["crp_high_cardiac"][1], crp_flag)
+        _track(partial_triggered, "crp", crp, THRESHOLDS["crp_high_cardiac"][1], ">", crp_too_high)
+        _track(partial_triggered, "lpa", lpa, THRESHOLDS2["lpa_borderline_high"], ">=", lpa_borderline_flag)
+
+    # --- Screening cadence --- Lp(a) is normally a one-time test (doesn't fluctuate like
+    # LDL/CRP), so when it's the only thing driving "Elevated susceptibility" the retest
+    # cadence shouldn't apply to it.
+    lpa_only = lpa_borderline_flag and not (ldl_flag or crp_flag) and not crp_too_high
+    screening = (
+        "Discuss with a cardiologist or GP promptly; repeat lipid panel and hsCRP in 6-12 weeks" if category == "Significant Pattern"
+        else ("Lipoprotein(a) is typically measured once and does not need to be repeated" if lpa_only
+              else "Repeat lipid panel and hsCRP in 6-12 months") if category == "Elevated susceptibility"
+        else ""
+    )
+    if crp_too_high:
+        screening += (" hs-CRP above 10 mg/L  is clinically significant because it usually reflects an active inflammatory process rather than cardiovascular risk"
+                       "; repeating the test in 2-4 weeks.")
+
+    ldl_abnormal = ldl_flag
+    crp_abnormal = crp_flag
+    lpa_abnormal = lpa_borderline_flag
+    missing_tests = []
+    if ldl_c is None:
+        missing_tests.append("LDL Cholesterol")
+    if crp is None:
+        missing_tests.append("CRP")
+    if lpa is None:
+        missing_tests.append("Lipoprotein(a)")
+
+    recommendation = screening
+    abnormal_names = [
+        n for n, f in (
+            ("LDL Cholesterol", ldl_abnormal),
+            ("CRP", crp_abnormal),
+            ("Lipoprotein(a)", lpa_abnormal),
+        ) if f
+    ]
+    if abnormal_names and missing_tests:
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"Please complete: {'; '.join(missing_tests)}. "
+            f"These are required for excluding other causes. {screening}"
+        )
+    elif abnormal_names and category != "Typical":
+        recommendation = (
+            f"Abnormal {', '.join(abnormal_names)} found. "
+            f"All required tests are available. {screening}"
+        )
 
     return [{
         "Condition": "Coronary Artery Disease",
         "Category": category,
         "Values": _fmt_values(ldl_c=ldl_c, crp=crp, lpa=lpa),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_coronary_artery_disease_schema = {
     'type': 'function',
@@ -890,10 +1265,8 @@ def evaluate_asthma(labs, patient, symptoms, family_history, past_history):
     # 2. Pull values from labs / patient
     eosinophils = labs.get("eosinophils")
     ige = labs.get("ige")
-    neutrophils = labs.get("neutrophils")
-    crp = labs.get("crp")
 
-    if eosinophils is None or ige is None or neutrophils is None or crp is None:
+    if eosinophils is None and ige is None:
         return [{
             "Condition": "Asthma",
             "Category": INSUFFICIENT_DATA,
@@ -903,39 +1276,58 @@ def evaluate_asthma(labs, patient, symptoms, family_history, past_history):
         }]
 
     # 3. Check if values are abnormal
-    eos_flag = is_elevated(eosinophils, THRESHOLDS["eosinophils_high_resp"])
-    ige_flag = is_above(ige, THRESHOLDS["ige_high_resp"])
-    neutrophils_flag = is_elevated(neutrophils, THRESHOLDS["neutrophils_high"])
-    crp_flag = is_above(crp, THRESHOLDS["crp_high_resp"])
-
+    eos_flag = is_elevated(eosinophils, THRESHOLDS["eosinophils_high_asthma"])
+    ige_flag = is_above(ige, THRESHOLDS["ige_high_asthma"])
+    eos_borderline_flag = is_elevated(eosinophils, THRESHOLDS2["eosinophils_borderline_high"])
+    ige_borderline_flag = is_above(ige, THRESHOLDS2["ige_borderline_high"])
+    
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if eos_flag and ige_flag and neutrophils_flag and crp_flag and (symptoms or family_history or past_history):
+    if (eos_flag or ige_flag) and (symptoms or family_history or past_history):
         category = "Early Pattern"
-        _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-        _track(triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
-        _track(triggered, "neutrophils", neutrophils, THRESHOLDS["neutrophils_high"], ">=", neutrophils_flag)
-        _track(triggered, "crp", crp, THRESHOLDS["crp_high_resp"], ">", crp_flag)
-    elif eos_flag and ige_flag and neutrophils_flag and crp_flag :
+        _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_asthma"], ">=", eos_flag)
+        _track(triggered, "ige", ige, THRESHOLDS["ige_high_asthma"], ">", ige_flag)
+    
+    elif (eos_borderline_flag or ige_borderline_flag):
         category = "Elevated susceptibility"
-        _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-        _track(triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
-        _track(triggered, "neutrophils", neutrophils, THRESHOLDS["neutrophils_high"], ">=", neutrophils_flag)
-        _track(triggered, "crp", crp, THRESHOLDS["crp_high_resp"], ">", crp_flag)
+        _track(triggered, "eosinophils", eosinophils, THRESHOLDS2["eosinophils_borderline_high"], ">=", eos_borderline_flag)
+        _track(triggered, "ige", ige, THRESHOLDS2["ige_borderline_high"], ">", ige_borderline_flag)
     else:
         category = "Typical"
-        _track(partial_triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-        _track(partial_triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
-        _track(partial_triggered, "neutrophils", neutrophils, THRESHOLDS["neutrophils_high"], ">=", neutrophils_flag)
-        _track(partial_triggered, "crp", crp, THRESHOLDS["crp_high_resp"], ">", crp_flag)
+        if eos_flag:
+            _track(partial_triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_asthma"], ">=", True)
+        elif eos_borderline_flag:
+            _track(partial_triggered, "eosinophils", eosinophils, THRESHOLDS2["eosinophils_borderline_high"], ">=", True)
+        if ige_flag:
+            _track(partial_triggered, "ige", ige, THRESHOLDS["ige_high_asthma"], ">", True)
+        elif ige_borderline_flag:
+            _track(partial_triggered, "ige", ige, THRESHOLDS2["ige_borderline_high"], ">", True)
+    # --- Screening cadence ---
+    screening = (
+        "Discuss with a physician promptly; consider pulmonary function testing (spirometry) and allergy workup." if category == "Early Pattern"
+        else "Repeat eosinophil count and IgE in 6-12 months, or sooner if respiratory symptoms develop." if category == "Elevated susceptibility"
+        else ""
+    )
+
+    recommendation = screening
+    if category == "Typical":
+        abnormal_names = [n for n, f in (("Eosinophils", eos_flag or eos_borderline_flag),
+                                          ("IgE", ige_flag or ige_borderline_flag)) if f]
+        if abnormal_names:
+            recommendation = (
+                f"You have abnormal {', '.join(abnormal_names)}, but no risk factor. "
+                "Repeat eosinophil count and IgE in 6-12 months, or sooner if respiratory symptoms develop."
+            )
 
     return [{
         "Condition": "Asthma",
         "Category": category,
-        "Values": _fmt_values(eosinophils=eosinophils, ige=ige, neutrophils=neutrophils, crp=crp),
+        "Values": _fmt_values(eosinophils=eosinophils, ige=ige),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_asthma_schema = {
     'type': 'function',
@@ -952,14 +1344,6 @@ evaluate_asthma_schema = {
                 'ige': {
                     'type': ['number', 'null'],
                     'description': 'ige, IU/mL. Null if not tested.',
-                },
-                'neutrophils': {
-                    'type': ['number', 'null'],
-                    'description': 'neutrophils, x10^9/L. Null if not tested.',
-                },
-                'crp': {
-                    'type': ['number', 'null'],
-                    'description': 'crp, mg/L. Null if not tested.',
                 },
                 'family_history': {
                     'type': 'array',
@@ -986,7 +1370,7 @@ evaluate_asthma_schema = {
                     'description': 'Which of these symptoms the patient reports.',
                 },
             },
-            'required': ['eosinophils', 'ige', 'neutrophils', 'crp', 'family_history', 'past_history', 'symptoms'],
+            'required': ['eosinophils', 'ige', 'family_history', 'past_history', 'symptoms'],
             'additionalProperties': False,
         },
         'strict': True,
@@ -998,35 +1382,48 @@ def evaluate_allergic_rhinitis(labs, patient, symptoms, family_history, past_his
     eosinophils = labs.get("eosinophils")
     ige = labs.get("ige")
 
-    if eosinophils is None or ige is None:
+    if eosinophils is None and ige is None:
         return [{"Condition": "Rhinitis", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
 
     # 3. Check if values are abnormal
-    eos_flag = in_range(eosinophils, THRESHOLDS["eosinophils_high_resp"] , THRESHOLDS["eosinophils_high_rhinitis"])
-    ige_flag = is_above(ige, THRESHOLDS["ige_high_resp"])
+    eos_flag = in_range(eosinophils, THRESHOLDS["eosinophils_high_rhinitis"] , THRESHOLDS["eosinophils_urgent_rhinitis"])
+    ige_flag = is_above(ige, THRESHOLDS["ige_high_rhinitis"])
+    eos_urgent_flag = is_above(eosinophils, THRESHOLDS["eosinophils_urgent_rhinitis"])
 
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if eos_flag and ige_flag and (symptoms or family_history or past_history):
+    if ((eos_flag or ige_flag) and (symptoms or family_history or past_history)) or symptoms:
             category = "Early Pattern"
-            _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-            _track(triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
-    elif eos_flag and ige_flag:
+            _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_rhinitis"], ">=", eos_flag)
+            _track(triggered, "ige", ige, THRESHOLDS["ige_high_rhinitis"], ">", ige_flag)
+    elif (eos_flag or ige_flag):
             category = "Elevated susceptibility"
-            _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-            _track(triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
+            _track(triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_rhinitis"], ">=", eos_flag)
+            _track(triggered, "ige", ige, THRESHOLDS["ige_high_rhinitis"], ">", ige_flag)
     else:
         category = "Typical"
-        _track(partial_triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_resp"], ">=", eos_flag)
-        _track(partial_triggered, "ige", ige, THRESHOLDS["ige_high_resp"], ">", ige_flag)
-        
+        _track(partial_triggered, "eosinophils", eosinophils, THRESHOLDS["eosinophils_high_rhinitis"], ">=", eos_flag)
+        _track(partial_triggered, "ige", ige, THRESHOLDS["ige_high_rhinitis"], ">", ige_flag)
+
+    # --- Screening cadence ---
+    screening = (
+        "Discuss with a physician; consider allergy workup (skin prick/specific IgE testing) and ENT referral if symptoms persist" if category == "Early Pattern"
+        else "Repeat eosinophil count and IgE in 6-12 months, or sooner if symptoms develop" if category == "Elevated susceptibility"
+        else ""
+    )
+    if eos_urgent_flag:
+        screening += (" Absolute eosinophil count >=1.5 x10^9/L (>=1,500 cells/uL) needs prompt medical review.")
+    recommendation = screening
+
     return [{
         "Condition": "Rhinitis",
         "Category": category,
         "Values": _fmt_values(eosinophils=eosinophils, ige=ige),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": screening,
+        "Recommendation": recommendation,
     }]
 evaluate_allergic_rhinitis_schema = {
     'type': 'function',
@@ -1090,7 +1487,7 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
     age = get_age(patient)
     ast_alt_ratio = labs.get("ast/alt")
 
-    if any(v is None for v in (alt, ast, ggt, triglycerides, hba1c, hdl_c, non_hdl_c, fib4, ast_alt_ratio)):
+    if fib4 is None:
         return [{"Condition": "NAFLD", "Category": INSUFFICIENT_DATA, "Values": "", "TriggeredValues": "", "PartialTriggered": ""}]
 
     # 3. Check if values are abnormal
@@ -1104,7 +1501,8 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
 
     ggt_flag = is_above(ggt, THRESHOLDS["ggt_high"])
     tg_flag = is_elevated(triglycerides, THRESHOLDS["triglycerides_high"])
-    hba1c_flag = is_elevated(hba1c, THRESHOLDS["hba1c_high_nafld"])
+    hba1c_risk_flag = is_elevated(hba1c, THRESHOLDS2["hba1c_borderline_low"])  # >=5.7: risk marker
+    hba1c_flag = is_elevated(hba1c, THRESHOLDS["hba1c_high_nafld"])  # >=6.5: diabetes
 
     hdl_threshold = THRESHOLDS["hdl_low_men"] if is_male(patient) else THRESHOLDS["hdl_low_women"]
     hdl_c_flag = is_below(hdl_c, hdl_threshold)
@@ -1118,12 +1516,21 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
     fib4_flag = is_elevated(fib4, fib4_threshold)
     fib4_high = is_elevated(fib4,THRESHOLDS["FIB4_ELEVATED"])
 
+    # count of: alt, ast/alt ratio, triglycerides, hdl, hba1c-risk (>=5.7)
+    metabolic_count = sum([alt_flag, ast_alt_ratio_flag, tg_flag, hdl_c_flag, hba1c_risk_flag, non_hdl_c_flag])
+
+    # --- Risk context: BMI or waist, diabetes ---
+    bmi = get_bmi(patient)
+    waist = get_waist(patient)
+    bmi_flag = is_elevated(bmi, THRESHOLDS["bmi_adult"])
+    diabetes_context = hba1c_flag or ("Type 2 diabetes" in family_history)
+    risk_context = bmi_flag or diabetes_context
+
     # 4. Decide category
     triggered = []
     partial_triggered = []
-    if (alt_flag and ast_alt_ratio_flag and ggt_flag and tg_flag
-            and hba1c_flag and hdl_c_flag and non_hdl_c_flag and fib4_high) or ((alt_flag and ast_alt_ratio_flag and ggt_flag and tg_flag
-            and hba1c_flag and hdl_c_flag and non_hdl_c_flag and fib4_high)and (symptoms or family_history or past_history)):
+    if fib4_high or (fib4_high and (alt_flag or ast_alt_ratio_flag or ggt_flag or tg_flag
+            or hba1c_flag or hdl_c_flag or non_hdl_c_flag or symptoms or family_history or past_history or risk_context)):
         category = "Significant Pattern"
         _track(triggered, "alt", alt, alt_threshold, ">", alt_flag)
         _track(triggered, "ggt", ggt, THRESHOLDS["ggt_high"], ">", ggt_flag)
@@ -1133,7 +1540,8 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
         _track(triggered, "non_hdl_c", non_hdl_c, THRESHOLDS["non_hdl_high"], ">", non_hdl_c_flag)
         _track(triggered, "fib4", fib4, THRESHOLDS["FIB4_ELEVATED"], ">=", fib4_high)
         _track(triggered, "ast/alt", ast_alt_ratio, THRESHOLDS["ast_alt_ratio_low"], ">", ast_alt_ratio_flag)
-    elif (alt_flag and ast_alt_ratio_flag and fib4_flag and tg_flag and hdl_c_flag and hba1c_flag) or (alt_flag and ast_alt_ratio_flag and fib4_flag and tg_flag and hdl_c_flag and hba1c_flag and (symptoms or family_history or past_history)):
+        _track(triggered, "bmi", bmi, THRESHOLDS["bmi_adult"], ">=", bmi_flag)
+    elif fib4_flag or (fib4_flag and (alt_flag or ast_alt_ratio_flag or tg_flag or hdl_c_flag or hba1c_flag or symptoms or family_history or past_history or risk_context)):
         category = "Early Pattern"
         _track(triggered, "alt", alt, alt_threshold, ">", alt_flag)
         _track(triggered, "ast/alt", ast_alt_ratio, THRESHOLDS["ast_alt_ratio_low"], ">", ast_alt_ratio_flag)
@@ -1141,6 +1549,14 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
         _track(triggered, "triglycerides", triglycerides, THRESHOLDS["triglycerides_high"], ">=", tg_flag)
         _track(triggered, "hba1c", hba1c, THRESHOLDS["hba1c_high_nafld"], ">=", hba1c_flag)
         _track(triggered, "hdl_c", hdl_c, hdl_threshold, "<=", hdl_c_flag)
+        _track(triggered, "bmi", bmi, THRESHOLDS["bmi_adult"], ">=", bmi_flag)
+    elif (not fib4_flag) and (not fib4_high) and metabolic_count >= 2:
+        category = "Elevated susceptibility"
+        _track(triggered, "ast/alt", ast_alt_ratio, THRESHOLDS["ast_alt_ratio_low"], ">", ast_alt_ratio_flag)
+        _track(triggered, "triglycerides", triglycerides, THRESHOLDS["triglycerides_high"], ">=", tg_flag)
+        _track(triggered, "hdl_c", hdl_c, hdl_threshold, "<=", hdl_c_flag)
+        _track(triggered, "hba1c", hba1c, THRESHOLDS2["hba1c_borderline_low"], ">=", hba1c_risk_flag)
+        _track(triggered, "bmi", bmi, THRESHOLDS["bmi_adult"], ">=", bmi_flag)
     else:
         category = "Typical"
         _track(partial_triggered, "alt", alt, alt_threshold, ">", alt_flag)
@@ -1152,13 +1568,25 @@ def evaluate_nafld(labs, patient, symptoms, family_history, past_history):
         _track(partial_triggered, "fib4", fib4, fib4_threshold, ">=", fib4_flag)
         _track(partial_triggered, "fib4", fib4, THRESHOLDS["FIB4_ELEVATED"], ">=", fib4_high)
         _track(partial_triggered, "ast/alt", ast_alt_ratio, THRESHOLDS["ast_alt_ratio_low"], ">", ast_alt_ratio_flag)
+        _track(partial_triggered, "bmi", bmi, THRESHOLDS["bmi_adult"], ">=", bmi_flag)
+
+
+    # --- Recommendation text ---
+    recommendation = (
+        "See a GP or hepatologist soon" if category == "Significant Pattern"
+        else "Discuss with a GP; FibroScan or ELF is the usual next step" if category == "Early Pattern"
+        else "No action now; repeat in 1-3 years if risk factors exist, or sooner if risk factors increase" if category == "Elevated susceptibility"
+        else ""
+    )
 
     return [{
         "Condition": "NAFLD",
         "Category": category,
         "Values": _fmt_values(alt=alt, ast=ast, ast_alt_ratio=ast_alt_ratio, ggt=ggt, triglycerides=triglycerides, hba1c=hba1c, hdl_c=hdl_c, non_hdl_c=non_hdl_c, fib4=fib4),
         "TriggeredValues": ", ".join(triggered),
-        "PartialTriggered": ", ".join(partial_triggered)
+        "PartialTriggered": ", ".join(partial_triggered),
+        "Screening": recommendation,
+        "Recommendation": recommendation,
     }]
 evaluate_nafld_schema = {
     'type': 'function',
@@ -1875,6 +2303,151 @@ evaluate_celiac_disease_schema = {
     },
 }
 
+def evaluate_gilbert_syndrome(labs, patient, symptoms, family_history, past_history):
+    total_bilirubin = labs.get("total_bilirubin")
+    direct_bilirubin = labs.get("direct_bilirubin")
+    indirect_bilirubin = labs.get("indirect_bilirubin")
+    alt = labs.get("alt")
+    ast = labs.get("ast")
+    alp = labs.get("alp")
+    ggt = labs.get("ggt")
+    
+    # Derive indirect bilirubin if it was not reported
+    if _to_float(indirect_bilirubin) is None and _to_float(total_bilirubin) is not None \
+            and _to_float(direct_bilirubin) is not None:
+        indirect_bilirubin = round(_to_float(total_bilirubin) - _to_float(direct_bilirubin), 2)
+
+    required = [total_bilirubin, direct_bilirubin, indirect_bilirubin, alt, ast, alp, ggt]
+    if any(_to_float(v) is None for v in required):
+        return [{"Condition": "Gilbert Syndrome", "Category": INSUFFICIENT_DATA,
+                 "Values": "", "TriggeredValues": "", "PartialTriggered": "",
+                 "Recommendation": "Please get a liver function test done (bilirubin split, ALT, AST, ALP, GGT)."}]
+
+
+    total_bilirubin_borderline_flag = in_range(total_bilirubin,THRESHOLDS2["total_bilirubin_borderline"][0],THRESHOLDS2["total_bilirubin_borderline"][1])
+    total_bilirubin_flag = in_range(total_bilirubin,THRESHOLDS["total_bilirubin"][0],THRESHOLDS["total_bilirubin"][1])
+
+    direct_bilirubin_flag = is_below(direct_bilirubin, THRESHOLDS2["direct_bilirubin_lower"])
+    indirect_bilirubin_flag = is_above(indirect_bilirubin, THRESHOLDS2["indirect_bilirubin_upper"])
+    alt_normal = is_low(alt, THRESHOLDS2["alt_upper"])
+    ast_normal = is_low(ast, THRESHOLDS2["ast_upper"])
+    alp_normal = in_range(alp,THRESHOLDS2["alp_range"][0],THRESHOLDS2["alp_range"][1],)
+    ggt_normal = in_range(ggt,THRESHOLDS2["ggt_lft_range"][0],THRESHOLDS2["ggt_lft_range"][1],)
+    
+    liver_enzyme = (alp_normal and ggt_normal and ast_normal and alt_normal)
+    parameter_early = (liver_enzyme and total_bilirubin_borderline_flag and direct_bilirubin_flag and indirect_bilirubin_flag)
+    parameter_sig = ((liver_enzyme and total_bilirubin_flag and direct_bilirubin_flag and indirect_bilirubin_flag))
+    
+    triggered = []
+    partial_triggered = []
+    if parameter_sig or (parameter_early and (symptoms or  family_history or past_history)):
+        category = "Significant Pattern"
+    elif parameter_early:
+        category = "Early Pattern"
+    else:
+        category = "Typical"
+    
+    if category in ("Significant Pattern", "Early Pattern"):
+        if total_bilirubin_flag:
+            _track_range(triggered, "total_bilirubin", total_bilirubin, THRESHOLDS["total_bilirubin"][0],THRESHOLDS["total_bilirubin"][1], True)
+        elif total_bilirubin_borderline_flag:
+            _track_range(triggered, "total_bilirubin", total_bilirubin, THRESHOLDS2["total_bilirubin_borderline"][0],THRESHOLDS2["total_bilirubin_borderline"][1], True)
+        _track(triggered, "indirect_bilirubin", indirect_bilirubin, THRESHOLDS2["indirect_bilirubin_upper"], ">", indirect_bilirubin_flag)
+        _track(triggered, "direct_bilirubin", direct_bilirubin, THRESHOLDS2["direct_bilirubin_lower"], "<", direct_bilirubin_flag)
+
+    # --- Partial: abnormal markers when the full pattern was not met ---
+    else:
+        if total_bilirubin_flag:
+            _track_range(partial_triggered, "total_bilirubin", total_bilirubin, THRESHOLDS["total_bilirubin"][0],THRESHOLDS["total_bilirubin"][1], True)
+        elif total_bilirubin_borderline_flag:
+            _track_range(partial_triggered, "total_bilirubin", total_bilirubin, THRESHOLDS2["total_bilirubin_borderline"][0],THRESHOLDS2["total_bilirubin_borderline"][1], True)
+        _track(partial_triggered, "indirect_bilirubin", indirect_bilirubin, THRESHOLDS2["indirect_bilirubin_upper"], ">", indirect_bilirubin_flag)
+        _track(partial_triggered, "direct_bilirubin", direct_bilirubin, THRESHOLDS2["direct_bilirubin_lower"], "<", direct_bilirubin_flag)
+        # Abnormal enzymes explain why it is not Gilbert-like
+        _track(partial_triggered, "alt", alt, THRESHOLDS2["alt_upper"], ">", not alt_normal)
+        _track(partial_triggered, "ast", ast,  THRESHOLDS2["ast_upper"], ">", not ast_normal)
+        _track_range(partial_triggered, "alp", alp, THRESHOLDS2["alp_range"][0],THRESHOLDS2["alp_range"][1], not alp_normal)
+        _track_range(partial_triggered, "ggt", ggt, THRESHOLDS2["ggt_lft_range"][0],THRESHOLDS2["ggt_lft_range"][1], not ggt_normal)
+
+    return [{
+            "Condition": "Gilbert Syndrome",
+            "Category": category,
+            "Values": _fmt_values(total_bilirubin=total_bilirubin, direct_bilirubin=direct_bilirubin,
+                                  indirect_bilirubin=indirect_bilirubin, alt=alt, ast=ast, alp=alp, ggt=ggt),
+            "TriggeredValues": ", ".join(triggered),
+            "PartialTriggered": ", ".join(partial_triggered)
+        }]
+evaluate_gilbert_syndrome_schema = {
+    'type': 'function',
+    'function': {
+        'name': 'evaluate_gilbert_syndrome',
+        'description': ('Evaluate Gilbert Syndrome susceptibility from the bilirubin split '
+                        '(total, direct, indirect) and liver enzymes (ALT, AST, ALP, GGT), '
+                        'plus clinical history. Blood-only - no genetics dependency.'),
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'total_bilirubin': {
+                    'type': ['number', 'null'],
+                    'description': 'total_bilirubin, mg/dL. Null if not tested.',
+                },
+                'direct_bilirubin': {
+                    'type': ['number', 'null'],
+                    'description': 'direct_bilirubin, mg/dL. Null if not tested.',
+                },
+                'indirect_bilirubin': {
+                    'type': ['number', 'null'],
+                    'description': 'indirect_bilirubin, mg/dL. Null if not tested (derived from total minus direct when both are given).',
+                },
+                'alt': {
+                    'type': ['number', 'null'],
+                    'description': 'alt (SGPT), U/L. Null if not tested.',
+                },
+                'ast': {
+                    'type': ['number', 'null'],
+                    'description': 'ast (SGOT), U/L. Null if not tested.',
+                },
+                'alp': {
+                    'type': ['number', 'null'],
+                    'description': 'alp, U/L. Null if not tested.',
+                },
+                'ggt': {
+                    'type': ['number', 'null'],
+                    'description': 'ggt, U/L. Null if not tested.',
+                },
+                'family_history': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'string',
+                        'enum': USER_CONTEXT.get('Gilbert Syndrome', {}).get('family_history', []),
+                    },
+                    'description': 'Which of these the patient reports in family history.',
+                },
+                'past_history': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'string',
+                        'enum': USER_CONTEXT.get('Gilbert Syndrome', {}).get('past_history', []),
+                    },
+                    'description': "Which of these are in the patient's own past medical history.",
+                },
+                'symptoms': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'string',
+                        'enum': USER_CONTEXT.get('Gilbert Syndrome', {}).get('symptoms', []),
+                    },
+                    'description': 'Which of these symptoms the patient reports.',
+                },
+            },
+            'required': ['total_bilirubin', 'direct_bilirubin', 'indirect_bilirubin',
+                         'alt', 'ast', 'alp', 'ggt',
+                         'family_history', 'past_history', 'symptoms'],
+            'additionalProperties': False,
+        },
+        'strict': True,
+    },
+}
 # Apply with_enrichment to every live evaluate_* in one place - the single
 # choke point that guarantees Domain/Blood Marker(s)/All Blood Marker(s)/
 # Snapshot Category are always present on every evaluate_*'s own return
@@ -1885,193 +2458,8 @@ for _evaluator_name in [
     "evaluate_hyperthyroidism", "evaluate_coronary_artery_disease", "evaluate_asthma",
     "evaluate_allergic_rhinitis", "evaluate_nafld", "evaluate_inflammatory_bowel_disease",
     "evaluate_hereditary_hemochromatosis", "evaluate_eczema", "evaluate_atopic_dermatitis",
-    "evaluate_prostate_risk","evaluate_Celiac_disease",
+    "evaluate_prostate_risk","evaluate_Celiac_disease","evaluate_gilbert_syndrome"
 ]:
     globals()[_evaluator_name] = with_enrichment(globals()[_evaluator_name])
 del _evaluator_name
 
-# ---------------------------------------------------------------------------
-# 4. Registry of all evaluators
-# ---------------------------------------------------------------------------
-
-# dead weight CLI approach
-# EVALUATORS = [
-#     evaluate_type2_diabetes,
-#     evaluate_hypothyroidism,
-#     evaluate_maturity_onset_diabetes_of_the_young,
-#     evaluate_hyperthyroidism,
-#     evaluate_coronary_artery_disease,
-#     evaluate_asthma,
-#     evaluate_allergic_rhinitis,
-#     evaluate_nafld,
-#     evaluate_inflammatory_bowel_disease,
-#     evaluate_hereditary_hemochromatosis,
-#     evaluate_eczema,
-#     evaluate_atopic_dermatitis,
-#     evaluate_prostate_risk
-# ]
-# 
-# def evaluate_all(labs: Dict[str, Any], patient: Dict[str, Any]) -> List[Dict[str, str]]:
-#     results = []
-#     for fn in EVALUATORS:
-#         results.extend(fn(labs, patient,family_history=False, past_history=False, symptoms=False,))
-#     return results
-# 
-# 
-# # ---------------------------------------------------------------------------
-# # 5. CSV I/O
-# # ---------------------------------------------------------------------------
-# 
-# PATIENT_COLUMNS = {"patient_id", "sex", "age"}
-# 
-# # Only these categories are written to the output. Anything else
-# # (i.e. "" / no pattern met) is filtered out of the report.
-# OUTPUT_FIELDNAMES = ["Domain", "Condition", "Category", "DNA Marker(s)", "Blood Marker(s)", "Triggering PRS", "Snapshot Category", "All Blood Marker(s)", "RSID_m", "Pathogenicity_m", "Elevation_p", "Threshold_p"]
-# VISIBLE_CATEGORIES = {"Significant Pattern", "Early Pattern", "Elevated susceptibility", "Typical", INSUFFICIENT_DATA}
-# # Columns that indicate a "long format" CSV (one row per lab parameter,
-# # rather than one column per lab). If both are present we pivot the
-# # rows into one wide record per patient before evaluating.
-# LONG_FORMAT_PARAM_COL_CANDIDATES = {"parameter", "test", "test_name", "lab", "lab_name"}
-# LONG_FORMAT_VALUE_COL_CANDIDATES = {"value", "result", "result_value", "lab_value"}
-# 
-# 
-# def _normalize_key(name: str) -> str:
-#     return str(name).strip().lower().replace(" ", "_")
-# 
-# 
-# def _load_rows(input_path: str) -> List[Dict[str, str]]:
-#     with open(input_path, newline="", encoding="utf-8-sig") as f_in:
-#         reader = csv.DictReader(f_in)
-#         return [
-#             {_normalize_key(k): (v.strip() if isinstance(v, str) else v) for k, v in raw_row.items()}
-#             for raw_row in reader
-#         ]
-# 
-# 
-# def _pivot_long_format(rows: List[Dict[str, str]], param_col: str, value_col: str) -> List[Dict[str, Any]]:
-#     """
-#     Turn long-format rows (one row per parameter/value pair) into one
-#     wide record per patient. If there's no patient_id column, every row
-#     is assumed to belong to a single patient (id left blank).
-#     """
-#     patients: Dict[str, Dict[str, Any]] = {}
-#     order: List[str] = []
-# 
-#     for row in rows:
-#         pid = row.get("patient_id", "") or ""
-#         if pid not in patients:
-#             patients[pid] = {"patient_id": pid}
-#             order.append(pid)
-#             for pc in PATIENT_COLUMNS:
-#                 if pc in row and row.get(pc):
-#                     patients[pid][pc] = row[pc]
-# 
-#         param = row.get(param_col)
-#         value = row.get(value_col)
-#         if not param:
-#             continue
-#         key = _normalize_key(param)
-#         patients[pid][key] = value
-# 
-#         # If the "parameter" row itself is sex/age (common in long-format
-#         # exports), also promote it into the patient-level fields so
-#         # is_male()/is_female()/get_age() can see it.
-#         if key in PATIENT_COLUMNS:
-#             patients[pid][key] = value
-# 
-#         # carry forward patient-level columns (sex/age) whenever present
-#         # as their own CSV columns
-#         for pc in PATIENT_COLUMNS:
-#             if pc in row and row.get(pc):
-#                 patients[pid][pc] = row[pc]
-# 
-#     return [patients[pid] for pid in order]
-# 
-# 
-# def process_csv(input_path: str, output_path: str) -> None:
-#     rows = _load_rows(input_path)
-#     if not rows:
-#         print("No rows found in input CSV.")
-#         with open(output_path, "w", newline="", encoding="utf-8") as f_out:
-#             writer = csv.DictWriter(f_out, fieldnames=OUTPUT_FIELDNAMES)
-#             writer.writeheader()
-#         return
-# 
-#     all_cols = set(rows[0].keys())
-#     param_col = next((c for c in LONG_FORMAT_PARAM_COL_CANDIDATES if c in all_cols), None)
-#     value_col = next((c for c in LONG_FORMAT_VALUE_COL_CANDIDATES if c in all_cols), None)
-# 
-#     if param_col and value_col:
-#         print(f"[FORMAT] Detected long-format CSV (parameter column='{param_col}', value column='{value_col}'). Pivoting to one record per patient.")
-#         wide_rows = _pivot_long_format(rows, param_col, value_col)
-#     else:
-#         print("[FORMAT] Detected wide-format CSV (one column per lab). Using rows as-is.")
-#         wide_rows = rows
-# 
-#     rows_out = []
-#     for row in wide_rows:
-#         patient = {k: row.get(k) for k in PATIENT_COLUMNS if k in row}
-#         labs = {k: v for k, v in row.items() if k not in PATIENT_COLUMNS}
-# 
-#         # --- DEBUG: print exactly what was fetched from the CSV for
-#         # this patient, BEFORE running any evaluator. Use this to
-#         # confirm column names/values are being read correctly and
-#         # that a rule not firing is a threshold issue, not a
-#         # missing/misnamed-column issue.
-#         print(f"\n[FETCHED] patient_id={patient.get('patient_id', '')}")
-#         print(f"  patient: {patient}")
-#         print(f"  labs:")
-#         for k, v in labs.items():
-#             print(f"    {k} = {v!r}")
-# 
-#         results = evaluate_all(labs, patient)
-# 
-#         # --- DEBUG: print every evaluator's result (even "" / no
-#         # pattern), so you can confirm whether a rule is firing based
-#         # on the fetched values above.
-#         print(f"  evaluations:")
-#         for r in results:
-#             cat_display = r["Category"] if r["Category"] else "(no pattern)"
-#             print(f"    {r['Condition']}: {cat_display}  |  {r.get('Values', '')}")
-# 
-#         for r in results:
-#             # Only show the condition if it hit "Significant Pattern"
-#             # or "Early Pattern" — skip blank/no-pattern results.
-#             if r["Category"] not in VISIBLE_CATEGORIES:
-#                 continue
-#             cat = r["Category"]
-#             domain = CONDITION_DOMAINS.get(r["Condition"], "General Health")
-#             
-#             
-#             blood_marker = r.get("TriggeredValues", "") if cat in {"Significant Pattern", "Early Pattern", "Elevated susceptibility"} else ""
-#             all_markers = r.get("TriggeredValues") or r.get("PartialTriggered") or ""
-#             mapped_category = _map_category_message(cat, all_markers)
-#             rows_out.append({
-#                 "Domain": domain,
-#                 "Condition": r["Condition"],
-#                 "Category": cat,
-#                 "DNA Marker(s)": "",  # Placeholder for future integration with genetic data
-#                 "Blood Marker(s)": blood_marker,
-#                 "Triggering PRS": "",
-#                 "Snapshot Category": mapped_category,
-#                 "All Blood Marker(s)": all_markers,
-#                 "RSID_m": "", 
-#                 "Pathogenicity_m": "", 
-#                 "Elevation_p": "", 
-#                 "Threshold_p": ""
-#             })
-# 
-#     with open(output_path, "w", newline="", encoding="utf-8") as f_out:
-#         writer = csv.DictWriter(f_out, fieldnames=OUTPUT_FIELDNAMES)
-#         writer.writeheader()
-#         writer.writerows(rows_out)
-# 
-# 
-# if __name__ == "__main__":
-#     if len(sys.argv) != 4:
-#         print("Usage: python blood_functions.py <input_labs.csv> <output_results.csv> <thresholds.json>")
-#         sys.exit(1)
-# 
-#     load_thresholds_from_file(sys.argv[3])
-#     process_csv(sys.argv[1], sys.argv[2])
-#     print(f"Done. Results written to {sys.argv[2]}")
