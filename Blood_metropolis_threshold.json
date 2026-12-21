@@ -2,24 +2,46 @@
   "THRESHOLDS": {
     "fasting_plasma_glucose_high": 126,
     "hba1c_high": 6.5,
+    "ogtt": 200,
+    "postprandial": 180,
+    "bmi_adult": 23,
+    "waist_men": 90,
+    "waist_women": 80,
+    "bmi_teen_boy": {
+        "10.0": 18.0, "10.5": 18.3, "11.0": 18.7, "11.5": 19.1,
+        "12.0": 19.5, "12.5": 19.8, "13.0": 20.2, "13.5": 20.5,
+        "14.0": 20.8, "14.5": 21.1, "15.0": 21.4, "15.5": 21.7,
+        "16.0": 22.0, "16.5": 22.4, "17.0": 22.6, "17.5": 22.9,
+        "18.0": 23.2
+      },
+      "bmi_teen_girl": {
+        "10.0": 18.4, "10.5": 18.8, "11.0": 19.3, "11.5": 19.8,
+        "12.0": 20.2, "12.5": 20.7, "13.0": 21.1, "13.5": 21.5,
+        "14.0": 21.8, "14.5": 22.0, "15.0": 22.3, "15.5": 22.4,
+        "16.0": 22.6, "16.5": 22.8, "17.0": 22.9, "17.5": 23.1,
+        "18.0": 23.2
+      },
     "tsh_high_hypothyroid": 10.0,
     "free_t4_low_hypothyroid": 0.8,
+    "total_t4_low_hypothyroid": 4.5,
     "tsh_low_hyperthyroid": 0.1,
     "free_t4_high_hyperthyroid": 1.8,
+    "total_t4_high_hyperthyroid": 12.0,
     "free_t3_high_hyperthyroid": 4.4,
+    "total_t3_high_hyperthyroid": 200,
     "TPOAB_UPPER_NORMAL": 5.61,
-    "age_low": 25,
+    "age_low": 35,
     "fasting_insulin_high":25,
 
     "ldl_high": 160,
-    "crp_high_cardiac": 3,
-    "lpa_high": 50,
+    "crp_high_cardiac": [3,10],
 
-    "eosinophils_high_resp": 0.5,
-    "eosinophils_high_rhinitis": 2.0,
-    "ige_high_resp": 114,
-    "neutrophils_high": 7.5,
-    "crp_high_resp": 3,
+    "eosinophils_high_asthma":0.5,
+    "ige_high_asthma": 150,
+    "eosinophils_high_rhinitis": 0.3,
+    "eosinophils_urgent_rhinitis": 1.5,
+    "ige_high_rhinitis": 114,
+
 
     "alt_high_men": 30,
     "alt_high_women": 20,
@@ -57,22 +79,30 @@
     "ige_high_eczema": 2000,
     "crp_high_skin": 3,
     "esr_high_eczema": 40,
-    "ttg_high": 30
+    "ttg_high": 30,
+    "pca": 35,
+    "total_bilirubin": [3,5]
   },
   "THRESHOLDS2": {
-    "fasting_plasma_glucose_borderline_low": 110,
+    "fasting_plasma_glucose_borderline_low": 100,
     "fasting_plasma_glucose_borderline_high": 125,
     "hba1c_borderline_low": 5.7,
     "hba1c_borderline_high": 6.4,
+    "ogtt": 140,
     "fasting_plasma_glucose_borderline_high_MODY": 100,
     "fasting_insulin_borderline_high": 7,
     "hba1c_borderline_MODY": 5.7,
     "tsh_borderline_hypothyroid": [5.4, 10.0],
     "tsh_borderline_hyperthyroid": [0.1, 0.4],
     "free_t4_range": [0.8, 1.8],
+    "total_t4_range": [5.0, 12.0],
     "free_t3_range": [0.91, 3.97],
+    "total_t3_range": [80, 200],
 
     "lpa_borderline_high": 50,
+
+    "eosinophils_borderline_high": 0.35,
+    "ige_borderline_high": 114,
 
     "alt_high_men": 30,
     "alt_high_women": 20,
@@ -89,7 +119,15 @@
     "crp_borderline_low": 5,
     "crp_borderline_high": 10,
     "esr_borderline": 20,
-    "PSA_Borderline" : 4,
-    "ttg_borderline_high": 20
-  }
-}
+    "ttg_borderline_high": 20,
+
+    "PSA_Borderline": 4,
+
+    "total_bilirubin_borderline": [1.2,3],
+    "direct_bilirubin_lower": 1,
+    "indirect_bilirubin_upper": 0.8,
+    "alt_upper": 41,
+    "ast_upper": 35,
+    "alp_range": [40, 129],
+    "ggt_lft_range": [12, 64]
+  }}
